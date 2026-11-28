@@ -577,7 +577,7 @@ function makeCharacter(name, outfit, weaponMaterial = materials.gold, size = 1, 
     roleCrest.parent = root;
     roleCrest.position.set(0, 2.43 * size, -0.02 * size);
     roleCrest.material = weaponMaterial;
-    const model = { root, body, chest, head, weapon, weaponRoot, staffRoot, staffCrystal, bowRoot, shield, arms, gloves, legs, cloak, role, roleCrest, pauldrons, boots };
+    const model = { name, size, root, body, chest, head, weapon, weaponRoot, staffRoot, staffCrystal, bowRoot, shield, arms, gloves, legs, cloak, role, roleCrest, pauldrons, boots };
     setCharacterRole(model, role);
     return model;
 }
@@ -617,6 +617,18 @@ function setCharacterRole(model, role) {
     model.chest.material = pixel;
     model.pauldrons.forEach(part => part.material = pixel);
     model.boots.forEach(part => part.material = pixel);
+
+    // Add the independently stored 3D character art without replacing the
+    // original combat meshes, attack pivots, or movement animation parts.
+    if (window.EtheriaArt) {
+        window.EtheriaArt.decorateCharacter(model, {
+            name: model.name,
+            role: model.role,
+            size: model.size,
+            scene,
+            glowLayer
+        });
+    }
 }
 function getCharacterAttackDuration(model) {
     const role = String(model?.role || 'warrior').toLowerCase();
@@ -1103,6 +1115,7 @@ function buildAdditionalRegions() {
         const regionMeshStart = scene.meshes.length;
         const regionTransformStart = scene.transformNodes.length;
         const regionLightStart = scene.lights.length;
+        const regionObstacleStart = worldObstacles.length;
         const ground = MeshBuilder.CreateGround(`${region.name} terrain`, { width: 144, height: 286, subdivisions: 4 }, scene);
         ground.position.copyFrom(region.center);
         ground.position.y = 0.012;
@@ -1238,7 +1251,8 @@ function buildAdditionalRegions() {
         regionVisuals[region.id] = {
             meshes: scene.meshes.slice(regionMeshStart),
             transforms: scene.transformNodes.slice(regionTransformStart),
-            lights: scene.lights.slice(regionLightStart)
+            lights: scene.lights.slice(regionLightStart),
+            obstacles: worldObstacles.slice(regionObstacleStart)
         };
     }
     // One connected expedition route: Forest -> Emberfall -> Frostveil -> Starfall -> Mire.
@@ -1300,7 +1314,8 @@ for (const obstacle of worldObstacles.slice(forestObstacleStart)) {
 regionVisuals.forest = {
     meshes: scene.meshes.slice(forestMeshStart),
     transforms: scene.transformNodes.slice(forestTransformStart),
-    lights: scene.lights.slice(forestLightStart)
+    lights: scene.lights.slice(forestLightStart),
+    obstacles: worldObstacles.slice(forestObstacleStart)
 };
 // Build the other four regions after the forest-only offset pass so their world coordinates stay exact.
 buildAdditionalRegions();
@@ -1314,10 +1329,28 @@ const baseCourtyard = MeshBuilder.CreateGround('base courtyard', { width: 15, he
 baseCourtyard.position.set(80, 0.03, 79);
 baseCourtyard.material = materials.path;
 baseCourtyard.receiveShadows = true;
+const radialRouteAngles = [0, 72, 144, 216, 288].map(degrees => {
+    const angle = degrees * Math.PI / 180;
+    return Math.atan2(-Math.cos(angle), Math.sin(angle));
+});
 for (let i = 0; i < 16; i++) {
     const angle = i * Math.PI * 2 / 16;
+    const blocksRoute = radialRouteAngles.some(routeAngle => {
+        const difference = Math.atan2(
+            Math.sin(angle - routeAngle),
+            Math.cos(angle - routeAngle)
+        );
+        return Math.abs(difference) < 0.19;
+    });
+    if (blocksRoute) continue;
+
     const radius = 20 + (i % 3) * 1.2;
-    makeTree(80 + Math.cos(angle) * radius, 80 + Math.sin(angle) * radius, 0.82 + (i % 4) * 0.08, i % 3);
+    makeTree(
+        80 + Math.cos(angle) * radius,
+        80 + Math.sin(angle) * radius,
+        0.82 + (i % 4) * 0.08,
+        i % 3
+    );
 }
 // Main approach, stone well, supply crates and a training target make the headquarters feel inhabited.
 const baseApproach = MeshBuilder.CreateGround('base approach road', { width: 5.8, height: 23 }, scene);
@@ -1339,6 +1372,38 @@ for (let i = 0; i < 34; i++) {
 
 baseApproach.position.set(80, 0.035, 66);
 baseApproach.material = materials.path;
+
+// Move the five full 3D regions into a ring around headquarters.
+// All their terrain, landmarks, entry/boss positions, dungeons, hazards,
+// spawn points, fireflies and collision obstacles are transformed together.
+const etheriaWorldLayout = window.EtheriaArt.placeRegionsAroundHeadquarters({
+    baseCenter,
+    radius: 270,
+    regionData: REGION_DATA,
+    regionOrder: REGION_ORDER,
+    regionVisuals,
+    hazards: regionHazards,
+    dungeonLandmarks,
+    fireflies
+});
+
+// Remove the old straight north/south region connectors and the single
+// headquarters-to-forest road. Five new physical roads replace them.
+for (const mesh of [...scene.meshes]) {
+    if (mesh.name === 'connecting regional stone road') {
+        mesh.dispose();
+    }
+}
+baseApproach.dispose();
+forestRoad.dispose();
+
+for (const regionId of REGION_ORDER) {
+    const route = etheriaWorldLayout.routes[regionId];
+    if (route) {
+        makeWorldRoad(route.from, route.to, 7.2);
+    }
+}
+
 const wellRim = MeshBuilder.CreateCylinder('courtyard stone well', { height: 0.75, diameter: 2.2, tessellation: 16 }, scene);
 wellRim.position.set(86, 0.38, 73);
 wellRim.material = materials.paleStone;
@@ -1410,10 +1475,21 @@ reaphel.root.position.set(78, 0, 72);
 const sylva = makeCharacter('Sylva', mat('Sylva ranger cloak', new Color3(0.34, 0.42, 0.24)), materials.bark, 0.98, 'ranger');
 sylva.root.position.set(82, 0, 72);
 const aureliaModel = makeCharacter('Aurelia', mat('Aurelia healer robes', new Color3(0.42, 0.49, 0.34)), materials.crystal, 1, 'healer');
-aureliaModel.root.position.set(3.5 + FOREST_OFFSET.x, 0, -3.8 + FOREST_OFFSET.z);
+aureliaModel.root.position.copyFrom(
+    etheriaWorldLayout.point(
+        'forest',
+        new Vector3(3.5 + FOREST_OFFSET.x, 0, -3.8 + FOREST_OFFSET.z)
+    )
+);
 aureliaModel.root.setEnabled(false);
-// Aurelia is the only additional companion in the Emerald Forest rescue.const guardianNPC = makeCharacter('Forest Guardian', mat('forest guardian cloak', new Color3(0.42, 0.48, 0.30)), materials.crystal, 1.02, 'mage');
-guardianNPC.root.position.set(4.5 + FOREST_OFFSET.x, 0, -3.5 + FOREST_OFFSET.z);
+// Aurelia is the only additional companion in the Emerald Forest rescue.
+const guardianNPC = makeCharacter('Forest Guardian', mat('forest guardian cloak', new Color3(0.42, 0.48, 0.30)), materials.crystal, 1.02, 'mage');
+guardianNPC.root.position.copyFrom(
+    etheriaWorldLayout.point(
+        'forest',
+        new Vector3(4.5 + FOREST_OFFSET.x, 0, -3.5 + FOREST_OFFSET.z)
+    )
+);
 const guardianStaffCrystal = MeshBuilder.CreateSphere('guardian staff crystal', { diameter: 0.35, segments: 8 }, scene);
 guardianStaffCrystal.parent = guardianNPC.root;
 guardianStaffCrystal.position.set(0.56, 2.05, 0);
@@ -3590,18 +3666,14 @@ function resolveActorOverlaps() {
 // Base, travel, planning and interaction actions.
 // -----------------------------------------------------------------------------
 function regionAtPosition(x, z) {
+    // Headquarters is the central hub.
     if (x >= 55 && x <= 105 && z >= 55 && z <= 105) return 'base';
+
+    // Detect the rotated physical terrain, then the roads connecting each
+    // region to camp. The unlock order remains REGION_ORDER.
     for (const id of REGION_ORDER) {
-        const b = REGION_DATA[id].bounds;
-        if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) return id;
-    }
-    // The narrow connector gaps inherit the area the player is approaching.
-    if (Math.abs(x - 80) < 5.5) {
-        if (z < 55 && z > -246) return 'forest';
-        if (z <= -240 && z > -526) return 'emberfall';
-        if (z <= -520 && z > -806) return 'frostveil';
-        if (z <= -800 && z > -1086) return 'starfall';
-        if (z <= -1080 && z > -1362) return 'mire';
+        if (etheriaWorldLayout.contains(id, x, z)) return id;
+        if (etheriaWorldLayout.onRoute(id, x, z)) return id;
     }
     return null;
 }
@@ -3666,7 +3738,11 @@ function updateRegionSceneVisibility() {
     const currentIndex = REGION_ORDER.indexOf(state.zone);
     for (const [id, bundle] of Object.entries(regionVisuals)) {
         const index = REGION_ORDER.indexOf(id);
-        const active = state.zone === 'base' ? id === 'forest' : Math.abs(index - currentIndex) <= 1;
+        const difference = Math.abs(index - currentIndex);
+        const ringDistance = currentIndex < 0
+            ? Number.POSITIVE_INFINITY
+            : Math.min(difference, REGION_ORDER.length - difference);
+        const active = state.zone === 'base' || ringDistance <= 1;
         for (const mesh of bundle.meshes || []) if (mesh && !mesh.isDisposed()) mesh.setEnabled(active);
         for (const node of bundle.transforms || []) if (node && !node.isDisposed()) node.setEnabled(active);
         for (const light of bundle.lights || []) if (light && !light.isDisposed()) light.setEnabled(active);
@@ -4096,8 +4172,14 @@ function updateWorldClock(dt) {
     glowLayer.intensity = night ? 1.05 : 0.72;
     if (night && !state.nightSpawned && state.zone === 'forest' && !state.bossDefeated) {
         state.nightSpawned = true;
-        addWolf(new Vector3(-14, 0, -20), true);
-        addWolf(new Vector3(14, 0, -22), true);
+        addWolf(
+            etheriaWorldLayout.point('forest', new Vector3(-14 + FOREST_OFFSET.x, 0, -20 + FOREST_OFFSET.z)),
+            true
+        );
+        addWolf(
+            etheriaWorldLayout.point('forest', new Vector3(14 + FOREST_OFFSET.x, 0, -22 + FOREST_OFFSET.z)),
+            true
+        );
         showToast('Night has fallen. Stronger wolves have entered the forest.');
     }
     if (!night)
@@ -4487,9 +4569,9 @@ function updateMovement(dt) {
         player.root.position.y += (0 - player.root.position.y) * Math.min(1, dt * 10);
         animateCharacterMovement(player, false, state.stepTime / 9);
     }
-    // Expanded continuous world bounds: headquarters, the original forest and all four new regions.
-    player.root.position.x = Math.max(12, Math.min(174, player.root.position.x));
-    player.root.position.z = Math.max(-1390, Math.min(112, player.root.position.z));
+    // World bounds cover the complete five-region ring around headquarters.
+    player.root.position.x = Math.max(-360, Math.min(520, player.root.position.x));
+    player.root.position.z = Math.max(-360, Math.min(520, player.root.position.z));
     const candidateZone = regionAtPosition(player.root.position.x, player.root.position.z);
     if (candidateZone && candidateZone !== 'base' && candidateZone !== state.zone && !isRegionUnlocked(candidateZone)) {
         player.root.position.copyFrom(positionBeforeMove);
@@ -4569,7 +4651,7 @@ let worldMapWasPaused = false;
 let guideWasPaused = true;
 function updateWorldMapNodes() {
     const host=document.getElementById('etheria-map-nodes'); if(!host)return;
-    const positions={forest:[50,12],emberfall:[82,31],frostveil:[82,70],starfall:[50,88],mire:[18,50]};
+    const positions={forest:[50,12],emberfall:[86,38],frostveil:[72,81],starfall:[28,81],mire:[14,38]};
     host.innerHTML='';
     REGION_ORDER.forEach((id,index)=>{
         const region=REGION_DATA[id], progress=state.regionProgress[id]||{};
